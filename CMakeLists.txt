@@ -14,8 +14,24 @@ target_compile_options(benchmark PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-march=native>
 )
 
-CPMAddPackage("gh:lemire/counters#v3.1.0")
+CPMAddPackage("gh:lemire/counters#v4.2.0")
 target_link_libraries(benchmark PRIVATE counters)
+
+# IPv4 parsing with the tables evicted between parses (cache-sweep benchmark).
+add_executable(cold_ipv4 benchmarks/cold_ipv4.cpp)
+target_include_directories(cold_ipv4 PRIVATE include benchmarks)
+target_compile_options(cold_ipv4 PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-march=native>
+)
+target_link_libraries(cold_ipv4 PRIVATE counters)
+
+# Exhaustive and randomized checks of the strict IPv4 kernels and of the IPv6
+# direct parser (long: the IPv4 phases take minutes).
+add_executable(verify_kernels benchmarks/verify_kernels.cpp)
+target_include_directories(verify_kernels PRIVATE include benchmarks)
+target_compile_options(verify_kernels PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-march=native>
+)
 
 # --- Competitor parsers fetched via CPM (no local installs required) ---
 

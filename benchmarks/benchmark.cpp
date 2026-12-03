@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <print>
 #include <random>
@@ -19,6 +20,11 @@
 #include "vtlmks_ipv6_opt.h"
 #include "mula_sse_ipv4.h"
 #include "simdzone_ipv4.h"
+#include "avx512ip_pext.h"
+#include "avx512ip_notab11.h"
+#include "ipv6_direct.h"
+#include "corpora.h"
+#include "corpus_bench.h"
 
 // Competitor libraries fetched via CPM (see CMakeLists.txt).
 #include "ipv6.h"                       // jrepp/ipv6-parse (pure C)
@@ -105,269 +111,52 @@ double pretty_print(const std::string &name, size_t num_values,
         std::print(" {:7.2f} i ", agg.fastest_instructions() / double(num_values));
         std::print(" {:7.2f} i/c ",
                agg.fastest_instructions() / double(agg.fastest_cycles()));
+        std::print(" {:7.3f} bm ", agg.fastest_branch_misses() / double(num_values));
   }
   std::print("\n");
   return double(num_values) / agg.fastest_elapsed_ns();
 }
 
-std::vector<std::string> generate_random_ipv6_addresses(size_t count) {
-    std::vector<std::string> strings;
-    strings.reserve(count);
-
-    // High-quality random number generator
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint64_t> dist(0, UINT64_MAX);
-
-    char buf[INET6_ADDRSTRLEN];
-
-    for (size_t i = 0; i < count; ++i) {
-        // Generate two 64-bit parts → 128-bit IPv6 address
-        uint64_t high = dist(gen);
-        uint64_t low  = dist(gen);
-
-        struct in6_addr addr{};
-
-        // Fill the 16 bytes in network byte order (big-endian)
-        for (int j = 0; j < 8; ++j) {
-            addr.s6_addr[j]     = static_cast<uint8_t>(high >> (56 - j * 8));
-            addr.s6_addr[j + 8] = static_cast<uint8_t>(low  >> (56 - j * 8));
-        }
-
-        // Convert binary to IPv6 string (compressed form)
-        if (inet_ntop(AF_INET6, &addr, buf, sizeof(buf)) != nullptr) {
-            strings.emplace_back(buf);
-        }
-    }
-
-    return strings;
+// The corpus strings are NUL-terminated, so the C library functions can take
+// them as they are.
+static int ipv6_inet_pton(const char *s, size_t, uint8_t *o) { return inet_pton(AF_INET6, s, o) == 1; }
+static int ipv6_vtlmks(const char *s, size_t n, uint8_t *o) { return vtlmks::parse_ipv6_avx512(s, n, o); }
+static int ipv6_vtlmks_opt(const char *s, size_t n, uint8_t *o) {
+  return vtlmks_opt::parse_ipv6_avx512_opt(s, n, o);
 }
+static int ipv6_ada_head(const char *s, size_t n, uint8_t *o) { return ada_head::parse_ipv6_ada_head(s, n, o); }
+static int ipv6_ada_head_scalar(const char *s, size_t n, uint8_t *o) {
+  return ada_head::parse_ipv6_ada_head_scalar(s, n, o);
+}
+static int ipv6_getaddrinfo(const char *s, size_t n, uint8_t *o) { return parse_getaddrinfo(AF_INET6, s, n, o); }
+static int ipv4_inet_pton(const char *s, size_t, uint32_t *o) { return inet_pton(AF_INET, s, o) == 1; }
+static int ipv4_inet_aton(const char *s, size_t, uint32_t *o) {
+  struct in_addr a{};
+  if (inet_aton(s, &a) == 0) return 0;
+  *o = a.s_addr;
+  return 1;
+}
+static int ipv4_getaddrinfo(const char *s, size_t n, uint32_t *o) { return parse_getaddrinfo(AF_INET, s, n, o); }
 
-// Runs every IPv6 parser over the same set of strings and prints a row each.
+// Runs every IPv6 parser over the same corpus, in a new random order on every
+// pass (see corpus_bench.h), and prints a row each.
 void benchmark_ipv6(const std::vector<std::string>& strings) {
-  size_t number_strings = strings.size();
-  volatile uint64_t counter = 0;
-
-  // We only consume a single byte of each result. Summing all 16 bytes would
-  // add work unrelated to parsing and dilute the measurement; reading one byte
-  // is enough to keep the parse from being optimized away.
-  auto count_classic = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (inet_pton(AF_INET6, ip_str.c_str(), &addr) == 1) {
-            c += addr.s6_addr[0];
-        }
-        // Invalid addresses are silently skipped
-    }
-    counter = c;
-  };
-  pretty_print("inet_pton", number_strings, counters::bench(count_classic));
-  auto count_vtlmks = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (vtlmks::parse_ipv6_avx512(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-        // Invalid addresses are silently skipped
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (vtlmks)", number_strings, counters::bench(count_vtlmks));
-  auto count_vtlmks_opt = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (vtlmks_opt::parse_ipv6_avx512_opt(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (vtlmks, optimized)", number_strings, counters::bench(count_vtlmks_opt));
-  auto count_ada = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (parse_ipv6_ada(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-        // Invalid addresses are silently skipped
-    }
-    counter = c;
-  };
-  pretty_print("ada (older snapshot)", number_strings, counters::bench(count_ada));
-  auto count_ada_head = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (ada_head::parse_ipv6_ada_head(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("ada HEAD (AVX-512 prefilter)", number_strings, counters::bench(count_ada_head));
-  auto count_ada_head_scalar = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (ada_head::parse_ipv6_ada_head_scalar(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("ada HEAD (no prefilter)", number_strings, counters::bench(count_ada_head_scalar));
-  auto count_getaddrinfo = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (parse_getaddrinfo(AF_INET6, ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("getaddrinfo", number_strings, counters::bench(count_getaddrinfo));
-  auto count_jrepp = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (parse_ipv6_jrepp(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("jrepp/ipv6-parse", number_strings, counters::bench(count_jrepp));
-  auto count_ipaddress = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (parse_ipv6_ipaddress(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("ipaddress", number_strings, counters::bench(count_ipaddress));
-  auto count_boost = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in6_addr addr{};
-        if (parse_ipv6_boost(ip_str.data(), ip_str.size(), addr.s6_addr)) {
-            c += addr.s6_addr[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("Boost.Asio", number_strings, counters::bench(count_boost));
+  using namespace corpus_bench;
+  corpus c = make(strings);
+  const size_t n = c.size();
+  pretty_print("inet_pton", n, time_ipv6<ipv6_inet_pton>(c));
+  pretty_print("AVX-512 (vtlmks)", n, time_ipv6<ipv6_vtlmks>(c));
+  pretty_print("AVX-512 (vtlmks, optimized)", n, time_ipv6<ipv6_vtlmks_opt>(c));
+  pretty_print("AVX-512 (direct)", n, time_ipv6<parse_ipv6_avx512_direct>(c));
+  pretty_print("ada (older snapshot)", n, time_ipv6<parse_ipv6_ada>(c));
+  pretty_print("ada HEAD (AVX-512 prefilter)", n, time_ipv6<ipv6_ada_head>(c));
+  pretty_print("ada HEAD (no prefilter)", n, time_ipv6<ipv6_ada_head_scalar>(c));
+  pretty_print("getaddrinfo", n, time_ipv6<ipv6_getaddrinfo>(c));
+  pretty_print("jrepp/ipv6-parse", n, time_ipv6<parse_ipv6_jrepp>(c));
+  pretty_print("ipaddress", n, time_ipv6<parse_ipv6_ipaddress>(c));
+  pretty_print("Boost.Asio", n, time_ipv6<parse_ipv6_boost>(c));
 }
 
-// Builds a corpus whose *textual shapes* match real-world IPv6, which is what a
-// parser actually sees. inet_ntop of uniform random bytes -- what
-// generate_random_ipv6_addresses does -- produces eight four-digit hextets and
-// essentially never a "::" or an embedded IPv4 literal, so it exercises only
-// the cheapest path a SIMD parser has. Measured on this machine, that one path
-// is 20 cycles/address while the "::" path is 40 and an IPv4-mapped address
-// costs 203, so the random corpus hides a 10x spread.
-//
-// Rather than assert ownership of specific allocations, the table below fixes
-// the two things that determine the rendered string: the prefix length (how
-// many leading hextets are pinned, hence where "::" can fall) and the interface
-// identifier's entropy. Blocks are drawn from the ranges the RIRs actually
-// allocate global unicast from, plus the special-purpose prefixes any real
-// capture contains.
-//
-// For genuinely observed addresses, pass a file instead -- see the TUM IPv6
-// Hitlist note in main(). This generator is the zero-setup approximation.
-std::vector<std::string> generate_realistic_ipv6_addresses(size_t count) {
-    struct Prefix { const char* net; int bits; int weight; };
-    // weights are rough shares of a typical capture, not measurements
-    static const Prefix prefixes[] = {
-        // global unicast, /32 allocations (the common RIR assignment size)
-        {"2001:0470::", 32, 6}, {"2001:4860::", 32, 8}, {"2001:19f0::", 32, 4},
-        {"2400:cb00::", 32, 6}, {"2600:1f00::", 32, 8}, {"2606:4700::", 32, 8},
-        {"2a00:1450::", 32, 8}, {"2a01:4f8::",  32, 5}, {"2a03:2880::", 32, 5},
-        {"2604:a880::", 32, 4},
-        // longer assignments: more pinned hextets, so shorter rendered strings
-        {"2620:00fe::",  48, 4}, {"2001:0db8:85a3::", 48, 3},
-        {"2600:1f18:6000::", 40, 3}, {"2a02:26f0:1700::", 44, 3},
-        // special purpose
-        {"fe80::",       10, 8},   // link-local
-        {"fd00::",        8, 4},   // unique local
-        {"::ffff:0:0",   96, 5},   // IPv4-mapped -- renders with dots
-        {"2001:0db8::",  32, 3},   // documentation
-        {"64:ff9b::",    96, 1},   // NAT64 -- also renders with dots
-    };
-    static const int kTotalWeight = [] {
-        int t = 0;
-        for (const auto& p : prefixes) { t += p.weight; }
-        return t;
-    }();
-
-    std::mt19937_64 gen(0x9E3779B97F4A7C15ULL);  // fixed seed: reproducible corpus
-    std::uniform_int_distribution<int> pick(0, kTotalWeight - 1);
-
-    std::vector<std::string> strings;
-    strings.reserve(count);
-    char buf[INET6_ADDRSTRLEN];
-
-    while (strings.size() < count) {
-        int r = pick(gen);
-        const Prefix* pfx = &prefixes[0];
-        for (const auto& p : prefixes) {
-            if (r < p.weight) { pfx = &p; break; }
-            r -= p.weight;
-        }
-
-        struct in6_addr addr{};
-        if (inet_pton(AF_INET6, pfx->net, &addr) != 1) { continue; }
-        uint8_t* b = addr.s6_addr;
-
-        // Interface identifier. Real captures are a mix: privacy-extension
-        // clients carry full-entropy IIDs (long hextets, no "::"), while
-        // infrastructure is overwhelmingly low-numbered (short hextets, a long
-        // "::" run). Both shapes matter -- they take different code paths.
-        const int style = (int)(gen() % 100);
-        const int host_bits = 128 - pfx->bits;
-        auto set_bit_range = [&](int from_bit, uint64_t value, int nbits) {
-            for (int i = 0; i < nbits; i++) {
-                const int bit = from_bit + nbits - 1 - i;
-                if (bit < 0 || bit >= 128) { continue; }
-                const uint8_t mask = (uint8_t)(1u << (7 - (bit & 7)));
-                if ((value >> i) & 1) { b[bit >> 3] |= mask; }
-                else                  { b[bit >> 3] &= (uint8_t)~mask; }
-            }
-        };
-
-        if (pfx->bits >= 96) {
-            // IPv4-mapped / NAT64: the low 32 bits are a v4 address
-            set_bit_range(96, gen() & 0xffffffffu, 32);
-        } else if (style < 40) {
-            // full-entropy IID (privacy extensions)
-            set_bit_range(128 - host_bits, gen(), host_bits > 64 ? 64 : host_bits);
-            if (host_bits > 64) { set_bit_range(pfx->bits, gen(), host_bits - 64); }
-        } else if (style < 80) {
-            // low / sequential host (servers, gateways, DNS resolvers)
-            set_bit_range(112, (uint64_t)(gen() % 4096), 16);
-        } else {
-            // EUI-64 from a MAC: ff:fe in the middle, universal/local bit set
-            set_bit_range(64, gen() & 0xffffffull, 24);
-            set_bit_range(88, 0xfffeu, 16);
-            set_bit_range(104, gen() & 0xffffffull, 24);
-            b[8] ^= 0x02;
-        }
-
-        if (inet_ntop(AF_INET6, &addr, buf, sizeof(buf)) == nullptr) { continue; }
-        const size_t n = std::strlen(buf);
-        if (n > 45) { continue; }  // outside the SIMD fast-path bound for every parser
-        strings.emplace_back(buf, n);
-    }
-    return strings;
-}
 
 // The composition is what makes the timings interpretable: a corpus with no
 // "::" and no dots is measuring one branch of a parser that has three.
@@ -382,6 +171,17 @@ void describe_corpus(const std::vector<std::string>& strings) {
     std::print("  {} addresses, {:.1f} chars avg, {:.1f}% contain \"::\", {:.1f}% embed IPv4\n",
                strings.size(), total / n, 100.0 * double(with_dc) / n,
                100.0 * double(with_dot) / n);
+}
+
+void describe_ipv4_corpus(const std::vector<std::string>& strings) {
+    size_t total = 0, len7 = 0;
+    for (const auto& s : strings) {
+        total += s.size();
+        len7 += s.size() == 7;
+    }
+    const double n = double(strings.size());
+    std::print("  {} addresses, {:.1f} chars avg, {:.1f}% of length 7\n",
+               strings.size(), total / n, 100.0 * double(len7) / n);
 }
 
 void collect_benchmark_results(size_t number_strings) {
@@ -480,197 +280,29 @@ void verify_dataset(const std::vector<std::string>& strings) {
     std::print("  Boost.Asio mismatches: {}\n", boost_mismatch);
 }
 
-std::vector<std::string> generate_random_ipv4_addresses(size_t count) {
-    std::vector<std::string> strings;
-    strings.reserve(count);
-
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint32_t> dist(0, UINT32_MAX);
-
-    char buf[INET_ADDRSTRLEN];
-
-    for (size_t i = 0; i < count; ++i) {
-        struct in_addr addr{};
-        addr.s_addr = htonl(dist(gen));
-        if (inet_ntop(AF_INET, &addr, buf, sizeof(buf)) != nullptr) {
-            strings.emplace_back(buf);
-        }
-    }
-
-    return strings;
-}
-
-void collect_ipv4_benchmark_results(size_t number_strings) {
-  std::vector<std::string> strings = generate_random_ipv4_addresses(number_strings);
-  volatile uint64_t counter = 0;
-
-  // As with IPv6, consume only a single byte of each result.
-  auto count_classic = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in_addr addr{};
-        if (inet_pton(AF_INET, ip_str.c_str(), &addr) == 1) {
-            c += ((const uint8_t*)&addr.s_addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("inet_pton", number_strings, counters::bench(count_classic));
-  auto count_avx512 = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512", number_strings, counters::bench(count_avx512));
-  auto count_avx512_notab = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_notab(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (no table)", number_strings, counters::bench(count_avx512_notab));
-  auto count_avx512_notab2 = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_notab2(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (no table 2)", number_strings, counters::bench(count_avx512_notab2));
-  auto count_avx512_notab3 = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_notab3(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (no table 3)", number_strings, counters::bench(count_avx512_notab3));
-  auto count_avx512_notab4 = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_notab4(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (no table 4)", number_strings, counters::bench(count_avx512_notab4));
-  auto count_avx512_notab5 = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_notab5(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (no table 5)", number_strings, counters::bench(count_avx512_notab5));
-  auto count_avx512_tiny = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_avx512vl_tiny(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("AVX-512 (512-byte table)", number_strings, counters::bench(count_avx512_tiny));
-  auto count_ada = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_ada(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("ada", number_strings, counters::bench(count_ada));
-  auto count_mula = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_mula_sse(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("Mula (SSE)", number_strings, counters::bench(count_mula));
-  auto count_simdzone = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_simdzone(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("simdzone (SSE)", number_strings, counters::bench(count_simdzone));
-  auto count_aton = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        struct in_addr addr{};
-        if (inet_aton(ip_str.c_str(), &addr) != 0) {
-            c += ((const uint8_t*)&addr.s_addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("inet_aton", number_strings, counters::bench(count_aton));
-  auto count_getaddrinfo = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_getaddrinfo(AF_INET, ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("getaddrinfo", number_strings, counters::bench(count_getaddrinfo));
-  auto count_ipaddress = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_ipaddress(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("ipaddress", number_strings, counters::bench(count_ipaddress));
-  auto count_boost = [&strings, &counter]() {
-    size_t c = 0;
-    for (const auto& ip_str : strings) {
-        uint32_t addr = 0;
-        if (parse_ipv4_boost(ip_str.data(), ip_str.size(), &addr)) {
-            c += ((const uint8_t*)&addr)[0];
-        }
-    }
-    counter = c;
-  };
-  pretty_print("Boost.Asio", number_strings, counters::bench(count_boost));
+// Runs every IPv4 parser over the same corpus, in a new random order on every
+// pass (see corpus_bench.h), and prints a row each.
+void benchmark_ipv4(const std::vector<std::string>& strings) {
+  using namespace corpus_bench;
+  corpus c = make(strings);
+  const size_t n = c.size();
+  pretty_print("inet_pton", n, time_ipv4<ipv4_inet_pton>(c));
+  pretty_print("AVX-512", n, time_ipv4<parse_ipv4_avx512vl>(c));
+  pretty_print("AVX-512 (pext table)", n, time_ipv4<parse_ipv4_avx512_pext>(c));
+  pretty_print("AVX-512 (no table)", n, time_ipv4<parse_ipv4_avx512vl_notab>(c));
+  pretty_print("AVX-512 (no table 2)", n, time_ipv4<parse_ipv4_avx512vl_notab2>(c));
+  pretty_print("AVX-512 (no table 3)", n, time_ipv4<parse_ipv4_avx512vl_notab3>(c));
+  pretty_print("AVX-512 (no table 4)", n, time_ipv4<parse_ipv4_avx512vl_notab4>(c));
+  pretty_print("AVX-512 (no table 5)", n, time_ipv4<parse_ipv4_avx512vl_notab5>(c));
+  pretty_print("AVX-512 (no table 11)", n, time_ipv4<parse_ipv4_avx512_notab11>(c));
+  pretty_print("AVX-512 (512-byte table)", n, time_ipv4<parse_ipv4_avx512vl_tiny>(c));
+  pretty_print("ada", n, time_ipv4<parse_ipv4_ada>(c));
+  pretty_print("Mula (SSE)", n, time_ipv4<parse_ipv4_mula_sse>(c));
+  pretty_print("simdzone (SSE)", n, time_ipv4<parse_ipv4_simdzone>(c));
+  pretty_print("inet_aton", n, time_ipv4<ipv4_inet_aton>(c));
+  pretty_print("getaddrinfo", n, time_ipv4<ipv4_getaddrinfo>(c));
+  pretty_print("ipaddress", n, time_ipv4<parse_ipv4_ipaddress>(c));
+  pretty_print("Boost.Asio", n, time_ipv4<parse_ipv4_boost>(c));
 }
 
 bool run_tests() {
@@ -768,6 +400,13 @@ bool run_tests() {
             all_ok = false;
             continue;
         }
+        struct in6_addr got_di{};
+        if (parse_ipv6_avx512_direct(s.data(), s.size(), got_di.s6_addr) != 1 ||
+            std::memcmp(ref.s6_addr, got_di.s6_addr, 16) != 0) {
+            std::print("FAIL  direct on {}\n", s);
+            all_ok = false;
+            continue;
+        }
         if (std::memcmp(ref.s6_addr, got_vo.s6_addr, 16) != 0) {
             std::print("FAIL  vtlmks-opt mismatch on {}\n", s);
             all_ok = false;
@@ -781,6 +420,45 @@ bool run_tests() {
     }
     if (all_ok) { std::print("ok    ipv6 parse ({} forms)\n", examples.size()); }
     return all_ok;
+}
+
+// The same cases as below, for one parser with the usual contract (strict
+// fast path, permissive ada fallback).
+template <int (*F)(const char *, size_t, uint32_t *)>
+static bool check_ipv4_parser(const char *name) {
+    bool ok = true;
+    auto expect = [&](const std::string &s, int want_ok, const void *want) {
+        uint32_t got = 0;
+        const int r = F(s.data(), s.size(), &got);
+        if (r != want_ok || (want_ok && std::memcmp(&got, want, 4) != 0)) {
+            std::print("FAIL  {} on {}\n", name, s);
+            ok = false;
+        }
+    };
+    for (const char *s : {"0.0.0.0", "192.168.0.1", "8.8.8.8", "255.255.255.255", "12.34.56.78"}) {
+        struct in_addr ref{};
+        inet_pton(AF_INET, s, &ref);
+        expect(s, 1, &ref.s_addr);
+    }
+    for (const char *s : {"192.168.1", "1", "16909060", "0x7f000001", "127.0.0.0x1", "0300.0250.0.1"}) {
+        struct in_addr ref{};
+        inet_aton(s, &ref);
+        expect(s, 1, &ref.s_addr);
+    }
+    for (const char *s : {"1234.5.6.7", "1.2345.6.7", "1..2.34", "12.3..4", "256.1.1.1", "1.256.1.1",
+                          "1.1.256.1", "1.1.1.256", "999.0.0.1", "1.2.3.999", "1.2.3.4.5", "1.2.3.:"}) {
+        expect(s, 0, nullptr);
+    }
+    const int kVal[4] = {0, 1, 12, 123};
+    for (int a = 1; a <= 3; a++)
+    for (int b = 1; b <= 3; b++)
+    for (int c = 1; c <= 3; c++)
+    for (int d = 1; d <= 3; d++) {
+        const std::string s = std::format("{}.{}.{}.{}", kVal[a], kVal[b], kVal[c], kVal[d]);
+        const uint8_t want[4] = {uint8_t(kVal[a]), uint8_t(kVal[b]), uint8_t(kVal[c]), uint8_t(kVal[d])};
+        expect(s, 1, want);
+    }
+    return ok;
 }
 
 bool run_ipv4_tests() {
@@ -1066,6 +744,8 @@ bool run_ipv4_tests() {
         }
     }
 
+    all_ok = check_ipv4_parser<parse_ipv4_avx512_pext>("AVX-512 (pext table)") && all_ok;
+    all_ok = check_ipv4_parser<parse_ipv4_avx512_notab11>("AVX-512 (no table 11)") && all_ok;
     if (all_ok) {
         std::print("ok    ipv4 parse ({} standard, {} unusual/fallback, "
                    "{} malformed-reject, 81 layouts, 6 overflow-reject, "
@@ -1089,6 +769,9 @@ static void print_usage(const char* prog) {
     std::print("  --no-tests             Skip correctness tests.\n");
     std::print("  --no-bench             Skip benchmarks.\n");
     std::print("  --data FILE            Real-world IPv6 address file to verify+benchmark.\n");
+    std::print("  --count N              Addresses per generated corpus (default 20000).\n");
+    std::print("  --fixed-order          Visit the corpus in the same order on every pass\n");
+    std::print("                         (default: a new random order per pass).\n");
     std::print("  --list                 List the available group names and exit.\n");
     std::print("  -h, --help             Show this help and exit.\n\n");
     std::print("Groups:");
@@ -1121,6 +804,7 @@ static bool add_names(const std::string& csv, std::set<std::string>& out) {
 int main(int argc, char **argv) {
     std::set<std::string> only;   // empty => all groups
     bool do_tests = true, do_bench = true;
+    size_t count = 20000;  // addresses per corpus (see corpus_bench.h)
     std::string datafile;
 
     for (int i = 1; i < argc; i++) {
@@ -1139,6 +823,9 @@ int main(int argc, char **argv) {
         }
         else if (arg == "--no-tests") { do_tests = false; }
         else if (arg == "--no-bench") { do_bench = false; }
+        else if (arg == "--fixed-order") { corpus_bench::fixed_order = true; }
+        else if (arg == "--count") { count = std::strtoul(next("--count"), nullptr, 10); }
+        else if (arg.starts_with("--count=")) { count = std::strtoul(arg.c_str() + 8, nullptr, 10); }
         else if (arg == "--data") { datafile = next("--data"); }
         else if (arg.starts_with("--data=")) { datafile = arg.substr(7); }
         else if (arg == "--only") { if (!add_names(next("--only"), only)) return 1; }
@@ -1165,21 +852,25 @@ int main(int argc, char **argv) {
 
     if (do_bench) {
         if (want("ipv6-parse")) {
-            std::vector<std::string> rnd = generate_random_ipv6_addresses(100000);
+            std::vector<std::string> rnd = generate_random_ipv6_addresses(count);
             std::print("\nIPv6 parse (random):\n");
             describe_corpus(rnd);
             benchmark_ipv6(rnd);
 
             // Same parsers, a corpus shaped like real traffic. The gap between
             // the two blocks is the point: see generate_realistic_ipv6_addresses.
-            std::vector<std::string> real_shape = generate_realistic_ipv6_addresses(100000);
+            std::vector<std::string> real_shape = generate_realistic_ipv6_addresses(count);
             std::print("\nIPv6 parse (realistic mix):\n");
             describe_corpus(real_shape);
             benchmark_ipv6(real_shape);
         }
         if (want("ipv4-parse")) {
             std::print("\nIPv4 parse (random):\n");
-            collect_ipv4_benchmark_results(100000);
+            benchmark_ipv4(generate_random_ipv4_addresses(count));
+            std::vector<std::string> real4 = generate_realistic_ipv4_addresses(count);
+            std::print("\nIPv4 parse (realistic mix):\n");
+            describe_ipv4_corpus(real4);
+            benchmark_ipv4(real4);
         }
     }
 
