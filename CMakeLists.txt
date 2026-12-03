@@ -34,6 +34,14 @@ target_compile_options(branch_learning PRIVATE
 )
 target_link_libraries(branch_learning PRIVATE counters)
 
+# The listings of the paper's Appendix A, compiled as printed and compared with
+# the shipped kernels.
+add_executable(appendix_check benchmarks/appendix/appendix_check.cpp)
+target_include_directories(appendix_check PRIVATE include benchmarks benchmarks/appendix)
+target_compile_options(appendix_check PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-march=native>
+)
+
 # Exhaustive and randomized checks of the strict IPv4 kernels and of the IPv6
 # direct parser (long: the IPv4 phases take minutes).
 add_executable(verify_kernels benchmarks/verify_kernels.cpp)
