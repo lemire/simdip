@@ -25,6 +25,15 @@ target_compile_options(cold_ipv4 PRIVATE
 )
 target_link_libraries(cold_ipv4 PRIVATE counters)
 
+# Branch misses with a fixed order against a new order on every pass, for
+# corpus sizes from 1,000 to 1,000,000 (does the predictor learn the corpus?).
+add_executable(branch_learning benchmarks/branch_learning.cpp)
+target_include_directories(branch_learning PRIVATE include benchmarks)
+target_compile_options(branch_learning PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-march=native>
+)
+target_link_libraries(branch_learning PRIVATE counters)
+
 # Exhaustive and randomized checks of the strict IPv4 kernels and of the IPv6
 # direct parser (long: the IPv4 phases take minutes).
 add_executable(verify_kernels benchmarks/verify_kernels.cpp)
