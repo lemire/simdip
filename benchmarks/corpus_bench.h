@@ -42,7 +42,11 @@ struct corpus {
   std::vector<uint32_t> off;  // start of the i-th visited string in arena
   std::vector<uint8_t> len;
   size_t size() const { return strings.size(); }
-  void restart() {  // every parser sees the same sequence of orders
+  // Every parser starts from the same seed, but bench_with_setup runs a
+  // number of warm-up passes that depends on the parser's speed, so the timed
+  // passes of two parsers do not see identical permutations: each sees a
+  // fresh, uniformly random order on every pass.
+  void restart() {
     std::iota(order.begin(), order.end(), 0u);
     rng.seed(seed);
   }

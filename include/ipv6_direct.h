@@ -26,9 +26,12 @@
 //     bytes of the quad, parsed by the strict IPv4 kernel, are patched in.
 //     No buffer round trip and no scalar reparse.
 //
-// Anything else the SIMD path declines goes to the scalar reference parser,
-// so the accepted language is exactly that of vtlmks::parse_ipv6_scalar
-// (inet_pton's).
+// Lengths outside [2, 45] and embedded-IPv4 strings the SIMD path cannot settle
+// go to the scalar reference parser. A dot-free string that the core rejects
+// is reported invalid directly (a second "::", a zone identifier, an over-long
+// group, a stray character): this relies on the core never rejecting a valid
+// dot-free address, which verify_kernels checks against inet_pton. The
+// accepted language is that of vtlmks::parse_ipv6_scalar (inet_pton's).
 
 #include "avx512ip_pext.h"
 #include "vtlmks_ipv6_opt.h"

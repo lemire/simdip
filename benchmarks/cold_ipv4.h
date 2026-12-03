@@ -4,8 +4,8 @@
 // stays in the first-level cache and is never charged for. A URL parser or a
 // log processor instead reaches its IPv4 routine only now and then, with
 // unrelated work in between. Here every parse is preceded by a sweep that
-// reads one byte per cache line of a buffer of `sweep` bytes, which evicts
-// tables from L1 (64 kB) or from L1 and much of L2's MRU state (256 kB).
+// reads one byte per cache line of a buffer of `sweep` bytes (64 kB or 256 kB),
+// which evicts the tables from L1; both buffers fit in L2.
 //
 // Two regimes:
 //  - sweep: every parse is preceded by a read of one byte per cache line of a
